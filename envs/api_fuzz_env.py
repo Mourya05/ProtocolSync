@@ -5,23 +5,24 @@ Gymnasium-compliant RL environment for adversarial API fuzzing.
 
 Architecture overview
 ─────────────────────
-                      ┌──────────────────────────────────┐
-  RL Policy           │         APIFuzzEnv               │
-  action: (f, op) ──▶ │  MutationEngine.apply(payload)   │
-                      │  HarnessRunner.execute(path, …)   │
-  observation ◀────── │  RewardEngine.compute(result, …)  │
-  reward      ◀────── │  _build_obs()                     │
-                      └──────────────────────────────────┘
+                       ┌──────────────────────────────────┐
+   RL Policy           │         APIFuzzEnv               │
+   action: (f, op, vi) ─▶ │  MutationEngine.apply(payload)   │
+                       │  HarnessRunner.execute(path, …)   │
+   observation ◀────── │  RewardEngine.compute(result, …)  │
+   reward      ◀────── │  _build_obs()                     │
+                       └──────────────────────────────────┘
 
 Action Space
 ────────────
-  ``MultiDiscrete([num_body_fields, NUM_OPERATORS])``
+  ``MultiDiscrete([num_body_fields, NUM_OPERATORS, MAX_POOL_SIZE])``
 
   • action[0] → index into the endpoint's body-field list
-  • action[1] → MutationOperator enum value (0–5)
+  • action[1] → MutationOperator enum value (0–6)
+  • action[2] → value_index: selects specific value from operator's value pool
 
-Observation Space (OBS_DIM = 5)
-────────────────────────────────
+Observation Space (OBS_DIM = 5 + num_fields)
+────────────────────────────────────────────────
   Index  Feature                          Range
   ─────  ───────────────────────────────  ──────────
     0    endpoint_indicator               1.0 (constant, single-endpoint)
@@ -29,6 +30,7 @@ Observation Space (OBS_DIM = 5)
     2    accumulated branch ratio         [0.0, 1.0]
     3    new-branch discovery flag        {0.0, 1.0}
     4    step progress  (step / max)      [0.0, 1.0]
+    5+   per-field last operator index    [0.0, 1.0] (normalized by NUM_OPERATORS-1)
 
 All observation components are clipped to [0.0, 1.0] and returned as float32.
 
@@ -54,7 +56,7 @@ import gymnasium as gym
 from gymnasium import spaces
 
 from core.parser import EndpointSpec, FieldSpec, OpenAPIParser
-from envs.actions import MutationEngine, NUM_OPERATORS
+from envs.actions import MutationEngine, MutationOperator, NUM_OPERATORS, _MAX_POOL_SIZE
 from envs.rewards import RewardConfig, RewardEngine
 from harness.runner import HarnessRunner
 
@@ -80,6 +82,29 @@ Updated on the first ``step()`` call to the actual measured latency, giving
 subsequent norm_latency computations a data-driven reference point.
 """
 
+# Per-endpoint explicit baseline payloads that are guaranteed to return 2xx
+_BASELINE_PAYLOADS: dict[str, dict] = {
+    "/order/create": {
+        "items": [{"product_id": "PROD-001", "quantity": 1, "unit_price": 10.0}],
+        "discount_pct": 0.0,
+        "total_amount": 10.0,
+        "customer_note": "baseline",
+    },
+    "/users/{user_id}/profile": {
+        "username": "testuser",
+        "start_date": "2024-01-01",
+        "end_date": "2024-12-31",
+        "metadata": {"source": "baseline"},
+    },
+    "/transfer": {
+        "from_account": "ACC-001",
+        "to_account": "ACC-002",
+        "amount": "100.00",
+        "currency": "USD",
+        "memo": "baseline transfer",
+    },
+}
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Environment
@@ -101,7 +126,7 @@ class APIFuzzEnv(gym.Env):
     branch_ceiling   : Upper bound for branch-ratio normalisation.
     baseline_latency_ms : Initial latency baseline (ms).
     baseline_payload : Pre-built payload dict to use on ``reset()``.  When None,
-                       the env auto-generates one from the schema.
+                       the env uses an endpoint-specific explicit baseline.
     """
 
     metadata: dict = {"render_modes": []}
@@ -153,26 +178,33 @@ class APIFuzzEnv(gym.Env):
         }
 
         # ── Baseline payload ──────────────────────────────────────────────
-        self._baseline_payload: dict = (
-            baseline_payload
-            if baseline_payload is not None
-            else self._auto_build_baseline()
-        )
+        # Use explicit baseline for known endpoints, otherwise auto-generate
+        if baseline_payload is not None:
+            self._baseline_payload: dict = baseline_payload
+        elif endpoint in _BASELINE_PAYLOADS:
+            self._baseline_payload = copy.deepcopy(_BASELINE_PAYLOADS[endpoint])
+        else:
+            self._baseline_payload = self._auto_build_baseline()
         self._payload: dict = {}           # working payload (set on reset)
 
         # ── Episode state ─────────────────────────────────────────────────
         self._step_count: int = 0
         self._last_status: int = 0         # 0 = "no request yet"
         self._new_branch_found: bool = False
+        self._last_latency_ms: float = 0.0
+        self._last_operator_per_field: list[int] = [0] * len(self._fields)
+        self._last_value_index_per_field: list[int] = [0] * len(self._fields)
+        self._seen_crash_signatures: set[str] = set()
 
         # ── Gymnasium spaces ──────────────────────────────────────────────
+        # Action: [field_idx, operator_idx, value_index]
         self.action_space = spaces.MultiDiscrete(
-            nvec=[len(self._fields), NUM_OPERATORS],
+            nvec=[len(self._fields), NUM_OPERATORS, _MAX_POOL_SIZE],
             dtype=np.int64,
         )
         self.observation_space = spaces.Box(
-            low=np.zeros(OBS_DIM, dtype=np.float32),
-            high=np.ones(OBS_DIM, dtype=np.float32),
+            low=np.zeros(OBS_DIM + len(self._fields), dtype=np.float32),
+            high=np.ones(OBS_DIM + len(self._fields), dtype=np.float32),
             dtype=np.float32,
         )
 
@@ -193,7 +225,7 @@ class APIFuzzEnv(gym.Env):
 
         Returns
         -------
-        observation : np.ndarray of shape (OBS_DIM,), dtype float32
+        observation : np.ndarray of shape (OBS_DIM + num_fields,), dtype float32
         info        : dict with episode metadata
         """
         super().reset(seed=seed)
@@ -202,6 +234,10 @@ class APIFuzzEnv(gym.Env):
         self._step_count = 0
         self._last_status = 0
         self._new_branch_found = False
+        self._last_latency_ms = 0.0
+        self._last_operator_per_field = [0] * len(self._fields)
+        self._last_value_index_per_field = [0] * len(self._fields)
+        self._seen_crash_signatures = set()
         self._runner.reset()
 
         obs = self._build_obs()
@@ -221,13 +257,13 @@ class APIFuzzEnv(gym.Env):
 
         Parameters
         ----------
-        action : Array-like ``[field_idx, operator_idx]``.
+        action : Array-like ``[field_idx, operator_idx, value_index]``.
                  Values outside valid range are **clipped** (not rejected), to
                  tolerate exploratory policy actions near space boundaries.
 
         Returns
         -------
-        observation  : np.ndarray (OBS_DIM,) float32 — next observation
+        observation  : np.ndarray (OBS_DIM + num_fields,) float32 — next observation
         reward       : float — scalar reward for this step
         terminated   : bool  — always False in Phase 2 (no natural terminal)
         truncated    : bool  — True when ``step_count >= max_steps``
@@ -237,13 +273,14 @@ class APIFuzzEnv(gym.Env):
         action_arr = np.asarray(action, dtype=np.int64).ravel()
         field_idx = int(np.clip(action_arr[0], 0, len(self._fields) - 1))
         op_idx    = int(np.clip(action_arr[1], 0, NUM_OPERATORS - 1))
+        val_idx   = int(np.clip(action_arr[2], 0, _MAX_POOL_SIZE - 1))
 
         target_field = self._fields[field_idx].name
         field_spec   = self._fields[field_idx]
 
         # ── Mutate payload ────────────────────────────────────────────────
         self._payload = self._mutation_engine.apply(
-            self._payload, target_field, op_idx, field_spec
+            self._payload, target_field, op_idx, field_spec, val_idx
         )
 
         # ── Execute request ───────────────────────────────────────────────
@@ -251,7 +288,7 @@ class APIFuzzEnv(gym.Env):
         result = self._runner.execute(
             self._method,
             filled_path,
-            json=self._payload if self._payload else None,
+            json_body=self._payload if self._payload else None,
         )
 
         # ── Calibrate latency baseline on first real measurement ──────────
@@ -263,9 +300,35 @@ class APIFuzzEnv(gym.Env):
         self._step_count += 1
         self._last_status = result.status_code
         self._new_branch_found = len(result.new_branches) > 0
+        self._last_latency_ms = result.latency_ms
+        self._last_operator_per_field[field_idx] = op_idx
+        self._last_value_index_per_field[field_idx] = val_idx
+
+        # ── Crash deduplication ───────────────────────────────────────────
+        crash_reward_multiplier = 1.0
+        if result.status_code == 500:
+            crash_sig = result.crash_signature
+            if crash_sig and crash_sig in self._seen_crash_signatures:
+                crash_reward_multiplier = 0.0
+            elif crash_sig:
+                self._seen_crash_signatures.add(crash_sig)
 
         # ── Reward ────────────────────────────────────────────────────────
         reward = self._reward_engine.compute(result, self._baseline_latency_ms)
+        # Apply crash deduplication: zero out crash term if signature already seen
+        if crash_reward_multiplier == 0.0:
+            # Recompute without crash term
+            cfg = self._reward_engine.config
+            safe_baseline = max(float(self._baseline_latency_ms), 1.0)
+            norm_latency = min(result.latency_ms / safe_baseline, cfg.latency_cap)
+            delta_branches = float(len(result.new_branches))
+            i_reject = 1.0 if result.status_code in {400, 422} else 0.0
+            reward = (
+                cfg.w_branch  * delta_branches
+                + cfg.w_latency * norm_latency
+                - cfg.w_reject  * i_reject
+                - cfg.step_penalty
+            )
 
         # ── Termination / truncation ──────────────────────────────────────
         terminated: bool = False                           # no natural terminal
@@ -275,12 +338,14 @@ class APIFuzzEnv(gym.Env):
         info: dict = {
             "episode_step"        : self._step_count,
             "status_code"         : result.status_code,
-            "latency_ms"          : result.latency_ms,
             "new_branches"        : len(result.new_branches),
             "accumulated_branches": len(result.accumulated_branches),
             "field_mutated"       : target_field,
             "operator_id"         : op_idx,
-            "operator_name"       : str(MutationEngine._infer_json_type.__name__),
+            "operator_name"       : MutationOperator(op_idx).name,
+            "value_index"         : val_idx,
+            "exception_type"      : result.exception_type,
+            "exception_trace"     : result.exception_trace,
         }
         return obs, float(reward), terminated, truncated, info
 
@@ -292,12 +357,13 @@ class APIFuzzEnv(gym.Env):
 
     def _build_obs(self) -> np.ndarray:
         """
-        Construct a normalised float32 observation vector of shape (OBS_DIM,).
+        Construct a normalised float32 observation vector of shape (OBS_DIM + num_fields,).
 
         All components are clipped to [0.0, 1.0] and explicitly cast to float32
         so that ``observation_space.contains(obs)`` always returns True.
         """
-        obs = np.empty(OBS_DIM, dtype=np.float32)
+        obs_dim = OBS_DIM + len(self._fields)
+        obs = np.empty(obs_dim, dtype=np.float32)
 
         # [0] Endpoint indicator: constant 1.0 for single-endpoint environment
         obs[0] = 1.0
@@ -315,6 +381,10 @@ class APIFuzzEnv(gym.Env):
 
         # [4] Step progress: fraction of max_steps consumed
         obs[4] = float(np.clip(self._step_count / self._max_steps, 0.0, 1.0))
+
+        # [5:] Per-field last operator index (normalized)
+        for i, op_idx in enumerate(self._last_operator_per_field):
+            obs[OBS_DIM + i] = float(np.clip(op_idx / (NUM_OPERATORS - 1), 0.0, 1.0))
 
         return obs
 
@@ -387,6 +457,11 @@ class APIFuzzEnv(gym.Env):
     def baseline_payload(self) -> dict:
         """Deep copy of the baseline payload used on ``reset()``."""
         return copy.deepcopy(self._baseline_payload)
+
+    @property
+    def last_latency_ms(self) -> float:
+        """Latency of the last executed request in milliseconds."""
+        return self._last_latency_ms
 
     def __repr__(self) -> str:  # noqa: D105
         return (

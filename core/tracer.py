@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import tempfile
 import threading
+import traceback
 from dataclasses import dataclass
 from typing import Any, Callable, TypeVar
 
@@ -52,6 +53,8 @@ class ExecutionResult:
     covered_branches    : Set of branch arc pairs ``(from_line, to_line)`` executed.
     new_branches        : Delta — arcs not seen in any prior call on this runner.
     accumulated_branches: Global monotonic set after incorporating this request.
+    exception_type      : Exception class name if an unhandled exception occurred (e.g. "ZeroDivisionError").
+    exception_trace     : Last target/ file:line from traceback where exception originated.
     """
 
     status_code: int
@@ -60,16 +63,28 @@ class ExecutionResult:
     covered_branches: frozenset[tuple[int, int]]     # (from_line → to_line)
     new_branches: frozenset[tuple[int, int]]         # delta vs. accumulated before this call
     accumulated_branches: frozenset[tuple[int, int]] # global set after this call
+    exception_type: str | None = None
+    exception_trace: str | None = None
 
     def __repr__(self) -> str:  # noqa: D105
-        return (
+        base = (
             f"ExecutionResult("
             f"status={self.status_code}, "
             f"latency={self.latency_ms:.2f}ms, "
             f"branches={len(self.covered_branches)}, "
             f"new={len(self.new_branches)}, "
-            f"accumulated={len(self.accumulated_branches)})"
+            f"accumulated={len(self.accumulated_branches)}"
         )
+        if self.exception_type:
+            base += f", exc={self.exception_type}"
+        return base + ")"
+
+    @property
+    def crash_signature(self) -> str | None:
+        """Unique signature for crash deduplication: exception_type + exception_trace."""
+        if self.exception_type and self.exception_trace:
+            return f"{self.exception_type}:{self.exception_trace}"
+        return None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -101,6 +116,27 @@ class BranchTracer:
         self._accumulated: frozenset[tuple[int, int]] = frozenset()
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _extract_exception_info(exc: BaseException) -> tuple[str | None, str | None]:
+        """Extract exception type and last target/ file:line from traceback."""
+        if exc is None:
+            return None, None
+        exc_type = type(exc).__name__
+        tb = traceback.extract_tb(exc.__traceback__)
+        last_target_frame = None
+        for frame in reversed(tb):
+            if "target/" in frame.filename:
+                last_target_frame = frame
+                break
+        if last_target_frame is None and tb:
+            # Fallback to last frame
+            last_target_frame = tb[-1]
+        if last_target_frame:
+            exc_trace = f"{last_target_frame.filename}:{last_target_frame.lineno}"
+        else:
+            exc_trace = "unknown"
+        return exc_type, exc_trace
+
     # ── Public ──────────────────────────────────────────────────────────────
 
     def measure_sync(
@@ -113,17 +149,21 @@ class BranchTracer:
         frozenset[tuple[int, int]],
         frozenset[tuple[int, int]],
         frozenset[tuple[int, int]],
+        str | None,   # exception_type
+        str | None,   # exception_trace
     ]:
         """
         Invoke ``fn(*args, **kwargs)`` under ``coverage.py`` branch tracing.
 
         Returns
         -------
-        ``(return_value, covered_arcs, new_arcs, accumulated_arcs)``
+        ``(return_value, covered_arcs, new_arcs, accumulated_arcs, exception_type, exception_trace)``
 
         * ``covered_arcs``   — branch arcs executed during *this* call.
         * ``new_arcs``       — subset of ``covered_arcs`` not in prior accumulated set.
         * ``accumulated_arcs``— updated global set (``prior ∪ covered_arcs``).
+        * ``exception_type``  — exception class name if unhandled exception occurred.
+        * ``exception_trace`` — last target/ file:line from traceback.
 
         The caller is responsible for timing if wall-clock latency is needed.
         """
@@ -141,8 +181,13 @@ class BranchTracer:
             )
 
             cov.start()
+            exc_info: tuple[str | None, str | None] = (None, None)
+            retval: _T
             try:
-                retval: _T = fn(*args, **kwargs)
+                retval = fn(*args, **kwargs)
+            except BaseException as exc:
+                exc_info = self._extract_exception_info(exc)
+                raise
             finally:
                 cov.stop()
                 cov.save()
@@ -156,7 +201,7 @@ class BranchTracer:
             new_accumulated = old_accumulated | covered_arcs
             self._accumulated = new_accumulated
 
-        return retval, covered_arcs, new_arcs, new_accumulated
+        return retval, covered_arcs, new_arcs, new_accumulated, exc_info[0], exc_info[1]
 
     def reset(self) -> None:
         """

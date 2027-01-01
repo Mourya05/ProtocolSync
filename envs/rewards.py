@@ -61,7 +61,7 @@ class RewardConfig:
     """
     w_crash:      float = 50.0
     w_branch:     float = 10.0
-    w_latency:    float =  2.0
+    w_latency:    float =  0.0
     w_reject:     float =  1.0
     step_penalty: float =  0.1
     latency_cap:  float = 10.0   # norm_latency is capped at this value

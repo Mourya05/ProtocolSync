@@ -28,15 +28,34 @@ Key design choices
 * ``BranchTracer`` uses ``concurrency="thread"`` so that branches executed
   inside Starlette's worker thread (where FastAPI route handlers run) are
   captured alongside main-thread branches.
+
+* JSON bodies are serialized with ``allow_nan=True`` so that NaN/Infinity
+  values reach the target application (they are valid in Python/JSON but
+  rejected by strict JSON encoders).
 """
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
 from starlette.testclient import TestClient
 
 from core.tracer import BranchTracer, ExecutionResult
+
+import traceback
+from pathlib import Path
+
+class CaptureExceptions:
+    def __init__(self, app):
+        self.app, self.last = app, None
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await self.app(scope, receive, send)
+        except Exception as exc:
+            self.last = exc
+            raise
 
 
 class HarnessRunner:
@@ -74,7 +93,8 @@ class HarnessRunner:
         source: list[str] | None = None,
     ) -> None:
         # raise_server_exceptions=False → 500 responses returned, not re-raised
-        self._client = TestClient(app, raise_server_exceptions=False)
+        self._capture = CaptureExceptions(app)
+        self._client = TestClient(self._capture, raise_server_exceptions=False)
         self._tracer = BranchTracer(source=source or ["target"])
 
     # ── Public API ───────────────────────────────────────────────────────────
@@ -84,7 +104,7 @@ class HarnessRunner:
         method: str,
         path: str,
         *,
-        json: Any = None,
+        json_body: Any = None,
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         content: bytes | None = None,
@@ -97,11 +117,11 @@ class HarnessRunner:
         method  : HTTP verb (case-insensitive).
         path    : URL path string, e.g. ``"/order/create"`` or
                   ``"/users/USR-1/profile"``.
-        json    : JSON-serialisable body dict.  Sets ``Content-Type: application/json``
-                  automatically (via ``httpx``).
+        json_body : JSON-serialisable body dict.  Serialized with ``allow_nan=True``
+                    so that NaN/Infinity values reach the target application.
         params  : URL query parameters as a ``{key: value}`` mapping.
         headers : Additional HTTP request headers.
-        content : Raw bytes body — mutually exclusive with *json*.
+        content : Raw bytes body — mutually exclusive with *json_body*.
 
         Returns
         -------
@@ -109,25 +129,37 @@ class HarnessRunner:
             Immutable telemetry record containing status code, latency, and the
             full branch-coverage delta for this specific request.
         """
+        # Serialize JSON body with allow_nan=True so NaN/Inf pass through
+        body_bytes: bytes | None = None
+        req_headers = dict(headers) if headers else {}
+        if json_body is not None:
+            body_bytes = json.dumps(json_body, allow_nan=True, separators=(",", ":")).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+
         def _send():
             return self._client.request(
                 method.upper(),
                 path,
-                json=json,
                 params=params,
-                headers=headers,
-                content=content,
+                headers=req_headers,
+                content=body_bytes if body_bytes is not None else content,
             )
-
+        self._capture.last = None
         t0 = time.perf_counter()
-        response, covered_arcs, new_arcs, accumulated = self._tracer.measure_sync(_send)
+        response, covered_arcs, new_arcs, accumulated, exc_type, exc_trace = self._tracer.measure_sync(_send)
         latency_ms = (time.perf_counter() - t0) * 1_000.0
 
         # Derive covered line numbers from arc endpoints
         covered_lines: frozenset[int] = frozenset(
             line for arc in covered_arcs for line in arc
         )
-
+        exc_type = exc_trace = None
+        if self._capture.last is not None:
+            frames = traceback.extract_tb(self._capture.last.__traceback__)
+            ours = [f for f in frames if "target" in Path(f.filename).parts]
+            frame = (ours or frames)[-1]
+            exc_type = type(self._capture.last).__name__
+            exc_trace = f"{Path(frame.filename).name}:{frame.lineno}"
         return ExecutionResult(
             status_code=response.status_code,
             latency_ms=latency_ms,
@@ -135,6 +167,8 @@ class HarnessRunner:
             covered_branches=covered_arcs,
             new_branches=new_arcs,
             accumulated_branches=accumulated,
+            exception_type=exc_type,
+            exception_trace=exc_trace,
         )
 
     def reset(self) -> None:
